@@ -261,6 +261,16 @@ struct
                   ("2.5E-3", 0.0025), ("1e0000000003", 1000.0),
                   ("25e-00000000004", 0.0025), ("1e300", 1E300), ("0", 0.0)]
 
+      val () = section "real reads powers of two"
+      (* Poly/ML 5.9.2 reads these decimals as half their value. *)
+      val () = List.app
+                 (fn (v, e) =>
+                    checkBool ("real reads " ^ v ^ " exactly")
+                      (true, (case realOf v of
+                                  Ok r => Real.== (r, Math.pow (2.0, e)) | Err _ => false)))
+                 [("2.220446049250313e-16", ~52.0), ("9223372036854775808.0", 63.0),
+                  ("9223372036854775808", 63.0), ("0.99999999999999999", 0.0), ("0.5", ~1.0)]
+
       val () = section "unusedKeys schema check"
       val usrc = [("PORT", "8080"), ("HOST", "x"), ("TYPO", "?"), ("EXTRA", "!")]
       val () = checkStringList "reports unused keys in order"
