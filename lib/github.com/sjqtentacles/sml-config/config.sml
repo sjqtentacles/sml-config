@@ -199,14 +199,16 @@ struct
 
   (* real: accept SML real syntax (and '-' for '~') but reject trailing junk,
      the words inf/infinity/nan that Real.scan also takes, and a number too large
-     for a finite real. An exponent of more than 9 digits is malformed: compilers
-     differ on whether scanning one gives a value or raises Overflow. *)
+     for a finite real. An exponent of more than 9 digits (leading zeros aside)
+     is malformed: compilers differ on whether scanning one gives a value or raises
+     Overflow. *)
   fun parseRealStrict raw =
     let
       val s = trim raw
       fun numeric c = Char.isDigit c orelse Char.contains ".eE+-~" c
       val expo = Substring.dropl (fn c => c <> #"e" andalso c <> #"E") (Substring.full s)
-      val expoDigits = Substring.size (Substring.dropl (not o Char.isDigit) expo)
+      val expoDigits =
+        Substring.size (Substring.dropl (fn c => not (Char.isDigit c) orelse c = #"0") expo)
       (* A reader over (string, index): yields chars and the remaining index. *)
       fun rdr i = if i < String.size s then SOME (String.sub (s, i), i + 1) else NONE
     in

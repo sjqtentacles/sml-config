@@ -172,7 +172,7 @@ own `.mlb`, or feed `sources.mlb` to `tools/polybuild` (Poly/ML).
 
 ## Tests
 
-110 deterministic checks: dotenv parsing (whole-line and trailing comments,
+112 deterministic checks: dotenv parsing (whole-line and trailing comments,
 blanks, trimming, quoting, `export`, last-duplicate-wins), strict typed readers (`int`/`real`/`char`),
 signed/negative ints, integer bounds (oversized numerals rejected without
 raising, identically on both compilers), defaults/`optional`/`withDefault`,
