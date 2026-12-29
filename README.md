@@ -55,9 +55,14 @@ end
 
 `bool` accepts `true/false`, `1/0`, `yes/no`, `on/off` (case-insensitive).
 `int`/`real` are strict: an optional sign followed by a valid number with no
-trailing junk (`"12ab"` and `"1.2x"` are rejected). `char` requires exactly one
+trailing junk (`"12ab"` and `"1.2x"` are rejected); `real` also rejects `inf`,
+`nan` and numbers too large for a finite real. `char` requires exactly one
 character. `oneOf key allowed` is an enum reader. `listOf sep`/`csv` split a
 value and trim each element (an empty value yields `[]`).
+
+`parseDotenv` drops a trailing comment (`PORT=8080 # dev`, `NAME="a # b" # c`): a
+`#` counts as one only after white space or after the closing quote, so `a#b`
+stays whole. A leading `export ` before the key is dropped too.
 
 `int` produces a machine `int`, whose width is fixed but compiler-dependent
 (32-bit under MLton's default, 63-bit under Poly/ML). To keep behaviour
@@ -76,10 +81,11 @@ rather than raising `Overflow` on MLton.
 - **Validation** (`ensure pred msg r` / `satisfy`): turns a successful value into
   `Err [msg]` unless it satisfies `pred`.
 - **Defaults** (`withDefault d r`): recovers from *any* error with `d`;
-  `stringOr`/`intOr`/`boolOr`/`realOr`/`charOr` default only on a *missing* key.
+  `stringOr`/`intOr`/`boolOr`/`realOr`/`charOr` default only on a *missing* key,
+  and `optional r` gives `NONE` only then: a malformed value is still an error.
 - **Scoping** (`prefixed pfx r` / `section name r`): runs `r` against a sub-source
   containing only keys under the prefix, with the prefix stripped. `section "db"`
-  is `prefixed "db."`.
+  is `prefixed "db."`. Error messages name the full key (`db.port`).
 - **Schema check** (`unusedKeys expected src`): lists distinct source keys not in
   `expected` (handy for catching typos), since readers do not track consumed keys.
 
@@ -166,13 +172,15 @@ own `.mlb`, or feed `sources.mlb` to `tools/polybuild` (Poly/ML).
 
 ## Tests
 
-60 deterministic checks: dotenv parsing (comments, blanks, trimming,
-quoting, last-duplicate-wins), strict typed readers (`int`/`real`/`char`),
+110 deterministic checks: dotenv parsing (whole-line and trailing comments,
+blanks, trimming, quoting, `export`, last-duplicate-wins), strict typed readers (`int`/`real`/`char`),
 signed/negative ints, integer bounds (oversized numerals rejected without
 raising, identically on both compilers), defaults/`optional`/`withDefault`,
-applicative error accumulation building a record, `oneOf` enums,
+`optional` on malformed values, applicative error accumulation building a
+record, `oneOf` enums,
 `listOf`/`csv` splitting, `ensure`/`satisfy` validation, `andThen`
-short-circuiting, `prefixed`/`section` scoping, and `unusedKeys` schema
+short-circuiting, `prefixed`/`section` scoping and its
+full-key messages, and `unusedKeys` schema
 checks. Run `make all-tests`.
 
 ## License

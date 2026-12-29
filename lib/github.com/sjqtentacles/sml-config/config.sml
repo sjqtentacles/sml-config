@@ -17,14 +17,46 @@ struct
       Substring.string cs
     end
 
-  fun unquote s =
-    let val n = String.size s in
-      if n >= 2
-         andalso ((String.sub (s, 0) = #"\"" andalso String.sub (s, n-1) = #"\"")
-                  orelse (String.sub (s, 0) = #"'" andalso String.sub (s, n-1) = #"'"))
-      then String.substring (s, 1, n - 2)
-      else s
+  (* The value part of a line (all that follows '='), without its comment.
+     Quoted: the text up to the first matching quote that is followed by nothing
+     but blanks or a '#' comment. Otherwise a '#' starts a comment only after
+     white space, so `a#b` and `#fff` are plain values. *)
+  fun parseValue raw =
+    let
+      val t = trim raw
+      val n = String.size t
+      fun endsAt i =
+        let val rest = trim (String.extract (t, i, NONE))
+        in rest = "" orelse String.isPrefix "#" rest end
+      fun closing (q, i) =
+        if i >= n then NONE
+        else if String.sub (t, i) = q andalso endsAt (i + 1) then SOME i
+        else closing (q, i + 1)
+      fun unquoted () =
+        let
+          val m = String.size raw
+          fun cut i =
+            if i >= m then m
+            else if String.sub (raw, i) = #"#" andalso i > 0
+                    andalso Char.isSpace (String.sub (raw, i - 1)) then i
+            else cut (i + 1)
+        in
+          trim (String.substring (raw, 0, cut 0))
+        end
+    in
+      if n >= 2 andalso (String.sub (t, 0) = #"\"" orelse String.sub (t, 0) = #"'")
+      then (case closing (String.sub (t, 0), 1) of
+                SOME i => String.substring (t, 1, i - 1)
+              | NONE => unquoted ())
+      else unquoted ()
     end
+
+  (* Drop a leading shell `export` word from a (trimmed) key. *)
+  fun dropExport k =
+    if String.isPrefix "export" k andalso String.size k > 6
+       andalso Char.isSpace (String.sub (k, 6))
+    then trim (String.extract (k, 6, NONE))
+    else k
 
   fun parseLine line =
     let
@@ -37,8 +69,8 @@ struct
               if Substring.isEmpty rest then NONE  (* no '=' present *)
               else
                 let
-                  val k = trim (Substring.string key)
-                  val v = unquote (trim (Substring.string (Substring.triml 1 rest)))
+                  val k = dropExport (trim (Substring.string key))
+                  val v = parseValue (Substring.string (Substring.triml 1 rest))
                 in
                   if k = "" then NONE else SOME (k, v)
                 end
@@ -63,29 +95,49 @@ struct
 
   (* ---- typed readers (applicative, error-accumulating) ---- *)
 
-  type 'a reader = source -> 'a outcome
+  (* Errors keep apart an absent key and everything else, for `optional`; `run`
+     turns them into plain messages. *)
+  datatype problem = Missing of string | Invalid of string
+  datatype 'a result = Good of 'a | Bad of problem list
 
-  fun pure x = fn _ => Ok x
+  (* A reader sees the whole source plus the key prefix it is scoped to, so its
+     messages can name the full key. *)
+  type scope = { prefix : string, src : source }
+  type 'a reader = scope -> 'a result
+
+  (* Look up [key] in the scope; [found] gets the full key and the raw value. *)
+  fun lookup ({ prefix, src } : scope) key found absent =
+    let val full = prefix ^ key
+    in case getStringOpt src full of SOME v => found (full, v) | NONE => absent full end
+
+  fun pure x = fn _ => Good x
 
   fun map f r =
-    fn src => (case r src of Ok x => Ok (f x) | Err e => Err e)
+    fn sc => (case r sc of Good x => Good (f x) | Bad e => Bad e)
 
   fun ap rf rx =
-    fn src =>
-      (case (rf src, rx src) of
-           (Ok f, Ok x) => Ok (f x)
-         | (Err e1, Err e2) => Err (e1 @ e2)
-         | (Err e1, Ok _) => Err e1
-         | (Ok _, Err e2) => Err e2)
+    fn sc =>
+      (case (rf sc, rx sc) of
+           (Good f, Good x) => Good (f x)
+         | (Bad e1, Bad e2) => Bad (e1 @ e2)
+         | (Bad e1, Good _) => Bad e1
+         | (Good _, Bad e2) => Bad e2)
 
   fun both ra rb = ap (map (fn a => fn b => (a, b)) ra) rb
 
-  fun missing key = Err ["missing required key: " ^ key]
+  fun missing key = Bad [Missing ("missing required key: " ^ key)]
   fun malformed key ty raw =
-    Err ["key " ^ key ^ " is not a valid " ^ ty ^ ": \"" ^ raw ^ "\""]
+    Bad [Invalid ("key " ^ key ^ " is not a valid " ^ ty ^ ": \"" ^ raw ^ "\"")]
 
-  fun string key =
-    fn src => (case getStringOpt src key of SOME v => Ok v | NONE => missing key)
+  (* Reader for one key: [parse] gives NONE when the raw value is not a [ty]. *)
+  fun required ty parse key absent =
+    fn sc =>
+      lookup sc key
+        (fn (full, v) => (case parse v of SOME x => Good x | NONE => malformed full ty v))
+        absent
+  fun orDefault default _ = Good default
+
+  fun string key = fn sc => lookup sc key (fn (_, v) => Good v) missing
 
   fun parseBool raw =
     case String.map Char.toLower raw of
@@ -123,118 +175,93 @@ struct
       else NONE
     end
 
-  fun int key =
-    fn src =>
-      (case getStringOpt src key of
-           NONE => missing key
-         | SOME v => (case parseIntStrict v of SOME n => Ok n | NONE => malformed key "int" v))
+  fun parseBoolTrim v = parseBool (trim v)
 
-  fun bool key =
-    fn src =>
-      (case getStringOpt src key of
-           NONE => missing key
-         | SOME v => (case parseBool (trim v) of SOME b => Ok b | NONE => malformed key "bool" v))
+  fun int key = required "int" parseIntStrict key missing
+  fun bool key = required "bool" parseBoolTrim key missing
 
   fun stringOr key default =
-    fn src => (case getStringOpt src key of SOME v => Ok v | NONE => Ok default)
+    fn sc => lookup sc key (fn (_, v) => Good v) (orDefault default)
+  fun intOr key default = required "int" parseIntStrict key (orDefault default)
+  fun boolOr key default = required "bool" parseBoolTrim key (orDefault default)
 
-  fun intOr key default =
-    fn src =>
-      (case getStringOpt src key of
-           NONE => Ok default
-         | SOME _ => int key src)
-
-  fun boolOr key default =
-    fn src =>
-      (case getStringOpt src key of
-           NONE => Ok default
-         | SOME _ => bool key src)
-
+  (* NONE only if every error is an absent key; a malformed value is reported. *)
   fun optional r =
-    fn src => (case r src of Ok x => Ok (SOME x) | Err _ => Ok NONE)
+    fn sc =>
+      (case r sc of
+           Good x => Good (SOME x)
+         | Bad e =>
+             if List.all (fn Missing _ => true | Invalid _ => false) e
+             then Good NONE else Bad e)
 
   fun withDefault default r =
-    fn src => (case r src of Ok x => Ok x | Err _ => Ok default)
+    fn sc => (case r sc of Good x => Good x | Bad _ => Good default)
 
-  (* real: accept SML real syntax but reject any trailing junk after the number. *)
+  (* real: accept SML real syntax (and '-' for '~') but reject trailing junk,
+     the words inf/infinity/nan that Real.scan also takes, and a number too large
+     for a finite real. An exponent of more than 9 digits is malformed: compilers
+     differ on whether scanning one gives a value or raises Overflow. *)
   fun parseRealStrict raw =
     let
       val s = trim raw
+      fun numeric c = Char.isDigit c orelse Char.contains ".eE+-~" c
+      val expo = Substring.dropl (fn c => c <> #"e" andalso c <> #"E") (Substring.full s)
+      val expoDigits = Substring.size (Substring.dropl (not o Char.isDigit) expo)
       (* A reader over (string, index): yields chars and the remaining index. *)
       fun rdr i = if i < String.size s then SOME (String.sub (s, i), i + 1) else NONE
     in
-      case Real.scan rdr 0 of
-          SOME (r, i) => if i = String.size s then SOME r else NONE
-        | NONE => NONE
+      if not (CharVector.all numeric s) orelse expoDigits > 9 then NONE
+      else
+        case Real.scan rdr 0 of
+            SOME (r, i) => if i = String.size s andalso Real.isFinite r then SOME r else NONE
+          | NONE => NONE
     end
+    handle Overflow => NONE
 
-  fun real key =
-    fn src =>
-      (case getStringOpt src key of
-           NONE => missing key
-         | SOME v => (case parseRealStrict v of SOME r => Ok r | NONE => malformed key "real" v))
+  fun parseChar v = if String.size v = 1 then SOME (String.sub (v, 0)) else NONE
 
-  fun char key =
-    fn src =>
-      (case getStringOpt src key of
-           NONE => missing key
-         | SOME v => if String.size v = 1 then Ok (String.sub (v, 0))
-                     else malformed key "char" v)
-
-  fun realOr key default =
-    fn src => (case getStringOpt src key of NONE => Ok default | SOME _ => real key src)
-
-  fun charOr key default =
-    fn src => (case getStringOpt src key of NONE => Ok default | SOME _ => char key src)
+  fun real key = required "real" parseRealStrict key missing
+  fun char key = required "char" parseChar key missing
+  fun realOr key default = required "real" parseRealStrict key (orDefault default)
+  fun charOr key default = required "char" parseChar key (orDefault default)
 
   fun oneOf key allowed =
-    fn src =>
-      (case getStringOpt src key of
-           NONE => missing key
-         | SOME v =>
-             if List.exists (fn a => a = v) allowed then Ok v
-             else Err ["key " ^ key ^ " must be one of {"
-                       ^ String.concatWith ", " allowed ^ "} but was \"" ^ v ^ "\""])
+    fn sc =>
+      lookup sc key
+        (fn (full, v) =>
+           if List.exists (fn a => a = v) allowed then Good v
+           else Bad [Invalid ("key " ^ full ^ " must be one of {"
+                              ^ String.concatWith ", " allowed ^ "} but was \"" ^ v ^ "\"")])
+        missing
 
   fun listOf sep key =
-    fn src =>
-      (case getStringOpt src key of
-           NONE => missing key
-         | SOME v =>
-             if v = "" then Ok []
-             else Ok (List.map trim (String.fields (fn c => c = sep) v)))
+    fn sc =>
+      lookup sc key
+        (fn (_, v) =>
+           if v = "" then Good []
+           else Good (List.map trim (String.fields (fn c => c = sep) v)))
+        missing
 
   fun csv key = listOf #"," key
 
   (* monadic sequencing (short-circuits) *)
   fun andThen r f =
-    fn src => (case r src of Ok x => (f x) src | Err e => Err e)
+    fn sc => (case r sc of Good x => (f x) sc | Bad e => Bad e)
   fun bind r f = andThen r f
 
   fun ensure pred msg r =
-    fn src => (case r src of
-                   Ok x => if pred x then Ok x else Err [msg]
-                 | Err e => Err e)
+    fn sc => (case r sc of
+                  Good x => if pred x then Good x else Bad [Invalid msg]
+                | Bad e => Bad e)
 
   fun satisfy pred msg r =
-    fn src => (case r src of
-                   Ok x => if pred x then Ok x else Err [msg]
-                 | Err e => Err e)
+    fn sc => (case r sc of
+                  Good x => if pred x then Good x else Bad [Invalid msg]
+                | Bad e => Bad e)
 
-  (* prefix scoping: build a sub-source of keys with the prefix stripped *)
+  (* prefix scoping: nested scopes concatenate their prefixes *)
   fun prefixed pfx r =
-    fn src =>
-      let
-        val sub =
-          List.mapPartial
-            (fn (k, v) =>
-               if String.isPrefix pfx k
-               then SOME (String.extract (k, String.size pfx, NONE), v)
-               else NONE)
-            src
-      in
-        r sub
-      end
+    fn ({ prefix, src } : scope) => r { prefix = prefix ^ pfx, src = src }
 
   fun section name r =
     let val pfx = if String.isSuffix "." name then name else name ^ "."
@@ -253,5 +280,8 @@ struct
       go src []
     end
 
-  fun run r src = r src
+  fun run r src =
+    case r { prefix = "", src = src } of
+        Good x => Ok x
+      | Bad e => Err (List.map (fn Missing m => m | Invalid m => m) e)
 end
