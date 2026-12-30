@@ -17,7 +17,9 @@ sig
 
   (* Parse a dotenv-style string into a source. Supports `KEY=value` lines,
      `#` comments, blank lines, surrounding whitespace, and single/double
-     quoted values. Later duplicate keys win. *)
+     quoted values. Later duplicate keys win. A `#` after white space or after
+     the closing quote starts a trailing comment (`a#b` is a plain value), and a
+     leading `export ` before the key is dropped. *)
   val parseDotenv : string -> source
 
   (* Look up a raw string. *)
@@ -31,7 +33,7 @@ sig
   val string : string -> string reader
   val int    : string -> int reader
   val bool   : string -> bool reader      (* true/false/1/0/yes/no/on/off *)
-  val real   : string -> real reader
+  val real   : string -> real reader      (* finite; no inf/nan *)
   val char   : string -> char reader      (* exactly one character *)
 
   (* Enum reader: value must be one of the given allowed strings. *)
@@ -48,6 +50,7 @@ sig
   val boolOr   : string -> bool -> bool reader
   val realOr   : string -> real -> real reader
   val charOr   : string -> char -> char reader
+  (* NONE if the only errors are missing keys; a malformed value stays an error. *)
   val optional : 'a reader -> 'a option reader
   (* Recover from any error with a fixed default. *)
   val withDefault : 'a -> 'a reader -> 'a reader
@@ -70,7 +73,8 @@ sig
   val ensure  : ('a -> bool) -> string -> 'a reader -> 'a reader
 
   (* Scope a reader to a key prefix: prefixed "db." r runs r against a source in
-     which only keys starting with "db." appear, with that prefix stripped.
+     which only keys starting with "db." appear, with that prefix stripped. Error
+     messages name the full key ("db.port").
      section is an alias reading "name." (a trailing dot is added if absent). *)
   val prefixed : string -> 'a reader -> 'a reader
   val section  : string -> 'a reader -> 'a reader

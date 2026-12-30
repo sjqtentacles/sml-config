@@ -180,6 +180,97 @@ struct
                  (true, (case Config.run (Config.section "web" (Config.string "host")) psrc of
                              Err _ => true | _ => false))
 
+      val () = section "scoped errors name the full key"
+      fun errs r src = case Config.run r src of Err es => es | Ok _ => ["no error"]
+      val () = checkStringList "section missing key"
+                 (["missing required key: db.port"], errs (Config.section "db" (Config.int "port")) [])
+      val () = checkStringList "section malformed value"
+                 (["key db.host is not a valid int: \"localhost\""],
+                  errs (Config.section "db" (Config.int "host")) psrc)
+      val () = checkStringList "section oneOf"
+                 (["key db.host must be one of {a, b} but was \"localhost\""],
+                  errs (Config.section "db" (Config.oneOf "host" ["a", "b"])) psrc)
+      val () = checkStringList "two sections stay apart"
+                 (["missing required key: a.port", "missing required key: b.port"],
+                  errs (Config.both (Config.section "a" (Config.int "port"))
+                                    (Config.section "b" (Config.int "port"))) [])
+      val () = checkStringList "nested sections"
+                 (["missing required key: a.b.c"],
+                  errs (Config.section "a" (Config.section "b" (Config.int "c"))) [])
+      val () = checkResultInt "nested sections find the value"
+                 (Ok 7, Config.run (Config.section "a" (Config.section "b" (Config.int "c")))
+                                   [("c", "1"), ("b.c", "2"), ("a.b.c", "7")])
+      val () = checkStringList "unscoped message is unchanged"
+                 (["missing required key: port"], errs (Config.int "port") [])
+
+      val () = section "dotenv comments and export"
+      fun dot name (line, want) =
+        checkBool name (true, Config.parseDotenv line = want)
+      val () = dot "comment after value" ("PORT=8080 # dev\n", [("PORT", "8080")])
+      val () = dot "comment after a tab" ("PORT=8080\t# dev", [("PORT", "8080")])
+      val () = dot "comment after double quotes" ("A=\"x # y\" # z", [("A", "x # y")])
+      val () = dot "comment after single quotes" ("A='x # y' # z", [("A", "x # y")])
+      val () = dot "comment touching the quote" ("A=\"x\"# z", [("A", "x")])
+      val () = dot "comment holding quotes" ("A=\"x\" # \"z\"", [("A", "x")])
+      val () = dot "value is only a comment" ("A= # none", [("A", "")])
+      val () = dot "# inside a word is kept" ("A=a#b", [("A", "a#b")])
+      val () = dot "# at the start of a value is kept" ("A=#fff", [("A", "#fff")])
+      val () = dot "empty quotes" ("A=\"\"", [("A", "")])
+      val () = dot "inner quotes are kept" ("A=\"say \"hi\"\"", [("A", "say \"hi\"")])
+      val () = dot "a lone quote is kept" ("A=\"", [("A", "\"")])
+      val () = dot "export dropped" ("export KEY=v", [("KEY", "v")])
+      val () = dot "export with extra blanks" ("  export \t KEY = v", [("KEY", "v")])
+      val () = dot "a key named export" ("export=v", [("export", "v")])
+      val () = dot "a key starting with export" ("exported=v", [("exported", "v")])
+
+      val () = section "optional reports malformed values"
+      fun optInt src = Config.run (Config.optional (Config.int "PORT")) src
+      val () = checkStringList "present but malformed"
+                 (["key PORT is not a valid int: \"abc\""],
+                  errs (Config.optional (Config.int "PORT")) [("PORT", "abc")])
+      val () = checkBool "absent is still NONE"
+                 (true, (case optInt [] of Ok NONE => true | _ => false))
+      val () = checkBool "all parts absent -> NONE"
+                 (true, (case Config.run (Config.optional (Config.both (Config.int "A") (Config.int "B"))) [] of
+                             Ok NONE => true | _ => false))
+      val () = checkBool "one absent, one malformed -> error"
+                 (true, (case Config.run (Config.optional (Config.both (Config.int "A") (Config.int "B")))
+                                         [("B", "x")] of
+                             Err es => List.length es = 2 | _ => false))
+      val () = checkStringList "failed validation is an error"
+                 (["port>0"],
+                  errs (Config.optional (Config.ensure (fn p => p > 0) "port>0" (Config.int "PORT")))
+                       [("PORT", "0")])
+      val () = checkResultInt "withDefault still recovers from a malformed value"
+                 (Ok 99, Config.run (Config.withDefault 99 (Config.int "PORT")) [("PORT", "abc")])
+
+      val () = section "real accepts finite numbers only"
+      fun realOf v = Config.run (Config.real "R") [("R", v)]
+      fun rejected v =
+        checkBool ("real rejects " ^ v)
+          (true, (case realOf v of Err _ => true | Ok _ => false) handle _ => false)
+      fun accepted (v, want) =
+        checkBool ("real accepts " ^ v)
+          (true, (case realOf v of
+                      Ok r => Real.abs (r - want) <= 1E~12 * Real.abs want | Err _ => false))
+      val () = List.app rejected
+                 ["nan", "NaN", "inf", "-inf", "+INF", "infinity", "1e400", "-1e400",
+                  "1e99999999999", "1e-99999999999", "", "e", "1.5 2"]
+      val () = List.app accepted
+                 [("1.5", 1.5), ("~1.5", ~1.5), ("+2", 2.0), (".5", 0.5), ("1e3", 1000.0),
+                  ("2.5E-3", 0.0025), ("1e0000000003", 1000.0),
+                  ("25e-00000000004", 0.0025), ("1e300", 1E300), ("0", 0.0)]
+
+      val () = section "real reads powers of two"
+      (* Poly/ML 5.9.2 reads these decimals as half their value. *)
+      val () = List.app
+                 (fn (v, e) =>
+                    checkBool ("real reads " ^ v ^ " exactly")
+                      (true, (case realOf v of
+                                  Ok r => Real.== (r, Math.pow (2.0, e)) | Err _ => false)))
+                 [("2.220446049250313e-16", ~52.0), ("9223372036854775808.0", 63.0),
+                  ("9223372036854775808", 63.0), ("0.99999999999999999", 0.0), ("0.5", ~1.0)]
+
       val () = section "unusedKeys schema check"
       val usrc = [("PORT", "8080"), ("HOST", "x"), ("TYPO", "?"), ("EXTRA", "!")]
       val () = checkStringList "reports unused keys in order"
